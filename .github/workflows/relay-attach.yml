@@ -1,0 +1,183 @@
+name: Attach release assets from relay
+
+on:
+  workflow_dispatch:
+    inputs:
+      manifest_url:
+        description: Temporary URL of the relay manifest JSON
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  attach-assets:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Download and reassemble assets
+        env:
+          MANIFEST_URL: ${{ inputs.manifest_url }}
+        run: |
+          set -euo pipefail
+          mkdir -p out relay-chunks
+          cat > relay-assemble.mjs <<'NODE'
+          import { createHash } from 'node:crypto';
+          import fs from 'node:fs';
+          import path from 'node:path';
+
+          const manifestUrl = process.env.MANIFEST_URL;
+          const CHUNKS_DIR = 'relay-chunks';
+          const UA = {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0 Safari/537.36',
+          };
+          const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+          async function fetchWithRetry(url, opts = {}, label = url) {
+            let lastErr;
+            for (let attempt = 1; attempt <= 6; attempt += 1) {
+              try {
+                const res = await fetch(url, { ...opts, redirect: 'follow' });
+                if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
+                return res;
+              } catch (err) {
+                lastErr = err;
+                console.log(`retry ${attempt}/6 ${label}: ${err.message}`);
+                await sleep(1500 * attempt);
+              }
+            }
+            throw lastErr;
+          }
+
+          async function fetchTmpfiles(pageUrl) {
+            const pageRes = await fetchWithRetry(pageUrl, { headers: UA }, `page ${pageUrl}`);
+            const html = await pageRes.text();
+            const match = html.match(/https:\/\/tmpfiles\.org\/dl\/[^"'<>\s]+/);
+            if (!match) throw new Error(`Direct link not found on ${pageUrl}`);
+            const direct = match[0].replace(/&amp;/g, '&');
+            const binRes = await fetchWithRetry(direct, { headers: { ...UA, Referer: pageUrl } }, `direct ${direct}`);
+            return Buffer.from(await binRes.arrayBuffer());
+          }
+
+          const manifestBuf = await fetchTmpfiles(manifestUrl);
+          const manifest = JSON.parse(manifestBuf.toString('utf8'));
+          if (manifest.releaseTag !== 'v3.1.31') throw new Error(`Unexpected release tag ${manifest.releaseTag}`);
+          console.log('Manifest loaded: ' + manifest.assets.map((a) => `${a.name} (${a.chunks.length} chunks, ${a.size} bytes)`).join('; '));
+
+          const tasks = [];
+          for (const [ai, asset] of manifest.assets.entries()) {
+            for (const [ci, chunk] of asset.chunks.entries()) {
+              tasks.push({ ai, ci, chunk, asset });
+            }
+          }
+          console.log(`Total chunks to download: ${tasks.length}`);
+
+          let cursor = 0;
+          let completed = 0;
+          const CONCURRENCY = 8;
+          const sha256 = (buf) => createHash('sha256').update(buf).digest('hex');
+
+          async function downloadOne(task) {
+            const filePath = path.join(CHUNKS_DIR, `${task.ai}-${String(task.ci).padStart(4, '0')}.bin`);
+            if (fs.existsSync(filePath)) {
+              const existing = fs.readFileSync(filePath);
+              if (existing.length === task.chunk.size && sha256(existing) === task.chunk.sha256) return;
+            }
+            const buf = await fetchTmpfiles(task.chunk.pageUrl);
+            if (buf.length !== task.chunk.size) {
+              throw new Error(`Size mismatch ${task.chunk.pageUrl}: ${buf.length} != ${task.chunk.size}`);
+            }
+            if (sha256(buf) !== task.chunk.sha256) {
+              throw new Error(`Hash mismatch ${task.chunk.pageUrl}`);
+            }
+            fs.writeFileSync(filePath, buf);
+          }
+
+          let taskFailure = null;
+          async function worker() {
+            while (!taskFailure) {
+              const index = cursor;
+              cursor += 1;
+              if (index >= tasks.length) return;
+              const task = tasks[index];
+              try {
+                let lastErr;
+                for (let attempt = 1; attempt <= 4; attempt += 1) {
+                  try {
+                    await downloadOne(task);
+                    lastErr = null;
+                    break;
+                  } catch (err) {
+                    lastErr = err;
+                    console.log(`chunk retry ${attempt}/4 ${task.asset.name}#${task.ci}: ${err.message}`);
+                    await sleep(1500 * attempt);
+                  }
+                }
+                if (lastErr) throw lastErr;
+                completed += 1;
+                if (completed % 10 === 0 || completed === tasks.length) {
+                  console.log(`downloaded ${completed}/${tasks.length}`);
+                }
+              } catch (err) {
+                taskFailure = err;
+                return;
+              }
+            }
+          }
+
+          await Promise.all(Array.from({ length: Math.min(CONCURRENCY, tasks.length) }, () => worker()));
+          if (taskFailure) throw taskFailure;
+
+          for (const [ai, asset] of manifest.assets.entries()) {
+            const outPath = path.join('out', asset.name);
+            const fd = fs.openSync(outPath, 'w');
+            const hash = createHash('sha256');
+            let total = 0;
+            try {
+              for (let ci = 0; ci < asset.chunks.length; ci += 1) {
+                const chunkPath = path.join(CHUNKS_DIR, `${ai}-${String(ci).padStart(4, '0')}.bin`);
+                const buf = fs.readFileSync(chunkPath);
+                fs.writeSync(fd, buf);
+                hash.update(buf);
+                total += buf.length;
+              }
+            } finally {
+              fs.closeSync(fd);
+            }
+            const sha = hash.digest('hex');
+            if (total !== asset.size) throw new Error(`Assembled size mismatch for ${asset.name}: ${total} != ${asset.size}`);
+            if (sha !== asset.sha256) throw new Error(`Assembled SHA256 mismatch for ${asset.name}`);
+            console.log(`Reassembled ${asset.name}: ${total} bytes sha256=${sha}`);
+          }
+          NODE
+          node relay-assemble.mjs
+      - name: Upload assets to draft release and verify
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_ID: "489943722"
+          REPO: "MusabUmair28/orvix-erp-releases"
+        run: |
+          set -euo pipefail
+          api="https://api.github.com/repos/$REPO"
+          upload="https://uploads.github.com/repos/$REPO/releases/$RELEASE_ID/assets"
+          files=( "ORVIX-ERP-Setup-3.1.31.exe" "ORVIX-ERP-Setup-3.1.31.exe.blockmap" "latest.yml" "ORVIX-ERP-Android-v3.1.31.apk" )
+          existing_json=$(curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$api/releases/$RELEASE_ID/assets?per_page=100")
+          for name in "${files[@]}"; do
+            ids=$(printf '%s' "$existing_json" | jq -r --arg n "$name" '.[] | select(.name == $n) | .id')
+            for id in $ids; do
+              echo "Deleting existing asset $name ($id)"
+              curl -fsS -X DELETE -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$api/releases/assets/$id"
+            done
+          done
+          for name in "${files[@]}"; do
+            echo "Uploading $name ($(stat -c%s "out/$name") bytes)"
+            curl -fsS -X POST \
+              -H "Authorization: Bearer $GH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              -H "Content-Type: application/octet-stream" \
+              --data-binary @"out/$name" \
+              "$upload?name=$name" | jq -r '"uploaded id=\(.id) name=\(.name) size=\(.size) state=\(.state)"'
+          done
+          echo "Verifying release assets:"
+          curl -fsSL -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" "$api/releases/$RELEASE_ID" | jq '{id, tag_name, draft, assets: [.assets[] | {name, size, state, digest}]}'
